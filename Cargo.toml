@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.99"
 description = "Send, request and receive files through FileRelay"
 repository = "https://github.com/FileRelayAI/filerelay-cli"
+license = "MIT"
 publish = false
 
 [dependencies]

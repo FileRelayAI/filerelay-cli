@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the CLI release archives and SHA256SUMS from the current checkout. Publishes nothing.
 # Needs a macOS host with both Apple rustup targets, plus Docker for Linux and Windows.
-# Every archive carries the third-party notices for the code linked into the binary.
+# Every archive carries the MIT license and third-party notices for linked code.
 # Usage: ./release.sh [OUTPUT_DIR]   (default: dist)
 set -eu
 
@@ -39,9 +39,9 @@ stage() { # target binary-path file-name
 
 # Fixed ownership and no macOS metadata, so the builder's account is not published.
 archive() { # target
-  cp "$notices" "$rust_std" "$work/stage/$1/"
+  cp LICENSE "$notices" "$rust_std" "$work/stage/$1/"
   COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 --uname root --gname root \
-    -czf "$out/filerelay-$1.tar.gz" -C "$work/stage/$1" filerelay "${notices##*/}" "${rust_std##*/}"
+    -czf "$out/filerelay-$1.tar.gz" -C "$work/stage/$1" filerelay LICENSE "${notices##*/}" "${rust_std##*/}"
 }
 
 # Remap the builder's home directory out of panic messages and C __FILE__ strings.
@@ -91,8 +91,8 @@ cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$rust_std"
 for built in "$work"/stage/*-apple-darwin "$work"/stage/*-linux-musl; do
   archive "${built##*/}"
 done
-cp "$notices" "$rust_std" "$work/stage/$target/"
-(cd "$work/stage/$target" && zip -q -X "$out/filerelay-$target.zip" filerelay.exe "${notices##*/}" "${rust_std##*/}")
+cp LICENSE "$notices" "$rust_std" "$work/stage/$target/"
+(cd "$work/stage/$target" && zip -q -X "$out/filerelay-$target.zip" filerelay.exe LICENSE "${notices##*/}" "${rust_std##*/}")
 
 (cd "$out" && shasum -a 256 filerelay-*.tar.gz filerelay-*.zip > SHA256SUMS)
 dirty=

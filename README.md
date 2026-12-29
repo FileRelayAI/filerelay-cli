@@ -118,3 +118,5 @@ Check the version and clean commit in `BUILD-INFO` before distributing the archi
 [install.sh](install.sh) downloads a published macOS or Linux archive from [GitHub Releases](https://github.com/FileRelayAI/filerelay-cli/releases) and verifies it against `SHA256SUMS`. Until a release is available, build from source. The checksums detect damaged downloads. A trusted release source is still required.
 
 For service and API documentation, visit [FileRelay Developers](https://www.filerelay.ai/developers).
+
+The FileRelay CLI is licensed under the MIT License. See [LICENSE](LICENSE).
