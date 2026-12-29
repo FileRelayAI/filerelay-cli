@@ -1118,8 +1118,8 @@ fn receive_rejects_path_traversal_reserved_names_and_existing_files_without_tran
     }
 }
 
-// HTTP fixtures exercise the actual binary. They do not prove Rails access
-// checks or real R2 signing/expiry; Rails command acceptance covers the former.
+// These fixtures exercise the real CLI against a local HTTP server. Server-side
+// authorization and storage URL signing and expiry are outside their scope.
 impl Server {
     fn fixture(mut handler: impl FnMut(&Request, &str) -> (u16, Vec<u8>) + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
