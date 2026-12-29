@@ -1,0 +1,20 @@
+THIRD-PARTY NOTICES FOR THE FILERELAY CLI
+
+The filerelay binary includes the third-party software below. Each license text
+is followed or preceded by the components it applies to.
+
+The Rust standard library's notices are in THIRD-PARTY-NOTICES-rust-std.html.
+The musl and mingw-w64 sections at the end apply to the Linux and Windows builds.
+
+================================================================================
+Rust crates
+================================================================================
+{{#each licenses}}
+
+--------------------------------------------------------------------------------
+{{{name}}}
+Used by:{{#each used_by}} {{{crate.name}}} {{{crate.version}}};{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+{{/each}}
