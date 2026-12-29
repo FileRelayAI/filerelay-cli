@@ -1,12 +1,12 @@
-use crate::{Result, credentials, random_text};
+use crate::{Result, USER_AGENT, credentials, random_text};
 use reqwest::{
-    Method, Url,
+    Method, StatusCode, Url,
     blocking::{Body, Client},
 };
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -15,7 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const HELP: &str = "\nCommands (login required):\n  request create [--expiry SECONDS] [--max-files N] [--max-bytes N] [--max-total-bytes N]\n  request get ID\n  send FILE...\n  package list | get ID | grant ID [TTL_SECONDS] | revoke ID\n  receive ID_OR_GRANT_URL [--output DIRECTORY]\n  audit PACKAGE_ID\n  webhook add HTTPS_URL --secret-file NEW_PRIVATE_FILE\n  webhook list | remove ID\n\nGrant TTL: 3600 seconds (1 hour) default and maximum, bounded by package retention.\nPackage get includes full caller-declared SHA-256 values; null means not provided.\nTransfers stream directly to/from storage; progress goes to stderr.\nReceive refuses unsafe filenames and existing files. See https://www.filerelay.ai/docs/cli for retries.\n";
+pub const HELP: &str = "\nCommands (login required, except to receive a GRANT_URL):\n  request create [--expiry SECONDS] [--max-files N] [--max-bytes N] [--max-total-bytes N]\n  request get ID\n  send FILE...\n  package list | get ID | grant ID [TTL_SECONDS] | revoke ID\n  receive ID_OR_GRANT_URL [--output DIRECTORY]\n  audit PACKAGE_ID\n  webhook add HTTPS_URL --secret-file NEW_PRIVATE_FILE\n  webhook list | remove ID\n\nGrant TTL: 3600 seconds (1 hour) default and maximum, bounded by package retention.\nPackage get includes full caller-declared SHA-256 values; null means not provided.\nTransfers stream directly to/from storage; progress goes to stderr.\nReceive refuses unsafe filenames and existing files. See https://www.filerelay.ai/docs/cli for retries.\n";
+const UNKNOWN_CHANGE: &str = "The change may already have been made. Check the dashboard, filerelay package list or filerelay webhook list before you run the command again.";
 const DEFAULT_GRANT_TTL: u64 = 3600;
 const PACKAGE_FIELDS: &[&str] = &[
     "id",
@@ -41,10 +42,31 @@ struct Api<'a> {
     client: &'a Client,
     storage: Client,
     origin: &'a str,
-    token: String,
+    // Absent when receiving a grant link, which never uses the API key.
+    token: Option<String>,
 }
+/// Why an API call failed.
+enum CallError {
+    /// The server refused the only attempt, so nothing changed.
+    Rejected(String),
+    /// Anything else. A mutation may have happened.
+    Other(String),
+}
+impl From<String> for CallError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+impl From<CallError> for String {
+    fn from(error: CallError) -> Self {
+        match error {
+            CallError::Rejected(error) | CallError::Other(error) => error,
+        }
+    }
+}
+type CallResult = std::result::Result<Value, CallError>;
 impl Api<'_> {
-    fn call(&self, method: Method, path: &str, body: Value) -> Result<Value> {
+    fn call(&self, method: Method, path: &str, body: Value) -> CallResult {
         self.call_while(method, path, body, || Ok(()))
     }
     /// `call`, for a request made while other work runs: an error from `check`
@@ -55,18 +77,23 @@ impl Api<'_> {
         path: &str,
         body: Value,
         mut check: impl FnMut() -> Result<()>,
-    ) -> Result<Value> {
+    ) -> CallResult {
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| "Not logged in for this server. Run filerelay login.".to_owned())?;
         let key = if method == Method::GET {
             None
         } else {
             Some(random_text()?)
         };
         let started = Instant::now();
+        let mut uncertain = false;
         loop {
             let mut request = self
                 .client
                 .request(method.clone(), format!("{}{path}", self.origin))
-                .bearer_auth(&self.token)
+                .bearer_auth(token)
                 .header("Accept", "application/json")
                 .header("X-FileRelay-Entry-Surface", "cli");
             if let Some(key) = &key {
@@ -76,33 +103,56 @@ impl Api<'_> {
             let failure = match response {
                 Ok(response) if response.status().is_success() => match response.json() {
                     Ok(value) => return Ok(value),
-                    Err(_) => "Invalid API response; outcome may be unknown".to_owned(),
+                    Err(_) => "Invalid API response".to_owned(),
                 },
-                Ok(response) if !response.status().is_server_error() => {
-                    return Err(format!(
+                // On a retry, 409 can mean the first attempt is still running,
+                // and rate limiting runs before replay: neither settles it.
+                Ok(response)
+                    if response.status().is_server_error()
+                        || (uncertain
+                            && matches!(
+                                response.status(),
+                                StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS
+                            )) =>
+                {
+                    format!("API request failed (HTTP {})", response.status().as_u16())
+                }
+                Ok(response) if uncertain => {
+                    return Err(CallError::Other(format!(
+                        "API request rejected (HTTP {}) after an unknown outcome. {UNKNOWN_CHANGE}",
+                        response.status().as_u16()
+                    )));
+                }
+                Ok(response) => {
+                    return Err(CallError::Rejected(format!(
                         "API request rejected (HTTP {}).",
                         response.status().as_u16()
-                    ));
+                    )));
                 }
-                Ok(response) => format!(
-                    "API request failed (HTTP {}); outcome may be unknown",
-                    response.status().as_u16()
-                ),
-                Err(_) => "API transport failed; outcome may be unknown".to_owned(),
+                Err(_) => "API transport failed".to_owned(),
             };
             check()?;
-            eprintln!(
-                "{failure}. Type retry to send the same request again without creating a duplicate, or press Enter to stop."
-            );
+            if key.is_some() {
+                uncertain = true;
+                eprintln!(
+                    "{failure}; outcome may be unknown. Type retry to send the same request again without creating a duplicate, or press Enter to stop."
+                );
+            } else {
+                eprintln!("{failure}. Type retry to try again, or press Enter to stop.");
+            }
             let mut answer = String::new();
             io::stdin()
                 .read_line(&mut answer)
-                .map_err(|_| "Could not read retry choice")?;
+                .map_err(|_| "Could not read retry choice".to_owned())?;
             check()?;
             // REST only promises replay within 24h. Never turn an expired key
             // into another mutation or generate a new key for an unknown result.
             if answer.trim() != "retry" || started.elapsed() >= Duration::from_secs(86400) {
-                return Err("Stopped. The change may already have been made. Check filerelay package list or the dashboard before you run the command again.".into());
+                return Err(CallError::Other(if key.is_some() {
+                    format!("Stopped. {UNKNOWN_CHANGE}")
+                } else {
+                    "Stopped.".to_owned()
+                }));
             }
         }
     }
@@ -113,7 +163,12 @@ impl Api<'_> {
         Ok(())
     }
     fn check_public(&self, text: &str) -> Result<()> {
-        if text.contains(&self.token) || text.contains("whsec_") {
+        if self
+            .token
+            .as_deref()
+            .is_some_and(|token| text.contains(token))
+            || text.contains("whsec_")
+        {
             return Err("Response unexpectedly included a secret".into());
         }
         Ok(())
@@ -138,19 +193,24 @@ pub fn run(
     action: &str,
     args: &[String],
 ) -> Result<()> {
+    let strings: Vec<&str> = args.iter().map(String::as_str).collect();
+    let token = match (action, strings.as_slice()) {
+        ("receive", [input, ..]) if !input.starts_with("PKG-") => None,
+        _ => Some(store.load()?),
+    };
     let api = Api {
         client,
         // Large transfers must not inherit the login/API 60-second total
         // timeout. Redirects remain disabled, and storage never gets a bearer.
         storage: Client::builder()
+            .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(None)
             .build()
             .map_err(|_| "Could not initialize storage client")?,
         origin,
-        token: store.load()?,
+        token,
     };
-    let strings: Vec<&str> = args.iter().map(String::as_str).collect();
     match (action, strings.as_slice()) {
         ("request", ["create", flags @ ..]) => {
             let mut body = json!({});
@@ -172,8 +232,7 @@ pub fn run(
             }
             let value = api.call(Method::POST, "/v1/requests", body)?;
             let url = api.link(&value, "/u/")?;
-            println!("{url}");
-            api.output(select(
+            let mut safe = select(
                 &value,
                 &[
                     "id",
@@ -183,7 +242,9 @@ pub fn run(
                     "max_bytes_per_file",
                     "max_total_bytes",
                 ],
-            ))
+            );
+            safe["url"] = json!(url.as_str());
+            api.output(safe)
         }
         ("request", ["get", id]) => {
             let value = api.call(
@@ -278,7 +339,17 @@ pub fn run(
         ("webhook", ["add", url, "--secret-file", path]) => {
             let path = Path::new(path);
             let mut destination = credentials::create_secret_file(path)?;
-            let value = api.call(Method::POST, "/v1/webhook_endpoints", json!({"url":url}))?;
+            let value = match api.call(Method::POST, "/v1/webhook_endpoints", json!({"url":url})) {
+                Ok(value) => value,
+                Err(error) => {
+                    // Keep the reserved file unless no endpoint can exist.
+                    if matches!(error, CallError::Rejected(_)) {
+                        drop(destination);
+                        let _ = fs::remove_file(path);
+                    }
+                    return Err(error.into());
+                }
+            };
             let endpoint = &value["webhook_endpoint"];
             let secret = text(endpoint, "secret")?;
             destination
@@ -672,7 +743,12 @@ fn upload(
     slots: &[Value],
     minted: Instant,
 ) -> Result<()> {
-    for ((file, size), slot) in local.iter().zip(slots) {
+    // Only multipart URLs can be renewed, so single uploads go first.
+    let (multipart, single): (Vec<_>, Vec<_>) = local
+        .iter()
+        .zip(slots)
+        .partition(|(_, slot)| slot["upload"]["kind"] == "multipart");
+    for ((file, size), slot) in single.into_iter().chain(multipart) {
         let upload = &slot["upload"];
         match text(upload, "kind")? {
             "single" => {
@@ -683,6 +759,9 @@ fn upload(
                     text(headers, "Content-Length")?.to_owned(),
                 );
                 uploads.wait()?;
+                if part_lifetime(url.as_str()).is_ok_and(|lifetime| minted.elapsed() >= lifetime) {
+                    return Err("An upload link expired before its file could start; package remains pending. Finish it in the dashboard, or revoke it and send fewer files at a time.".into());
+                }
                 uploads.start(None, url, file, 0, *size, Some(headers));
             }
             "multipart" => {
@@ -845,6 +924,24 @@ fn resolve_download(api: &Api<'_>, grant_url: Url) -> Result<Value> {
     }
     response.json().map_err(|_| "Invalid grant response".into())
 }
+fn create_new(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+/// Moves a finished download to its real name, never over an existing file.
+fn place(partial: &Path, target: &Path) -> Result<()> {
+    // A rename can overwrite. Claiming the name first cannot, and the rename
+    // then replaces only that empty claim.
+    create_new(target).map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => {
+            "A file with this name appeared during the download; nothing was overwritten"
+        }
+        _ => "Could not save download",
+    })?;
+    fs::rename(partial, target).map_err(|_| {
+        let _ = fs::remove_file(target);
+        "Could not save download".into()
+    })
+}
 fn receive(api: &Api<'_>, input: &str, directory: &Path) -> Result<()> {
     if !directory.is_dir() {
         return Err("Output directory must exist".into());
@@ -858,8 +955,11 @@ fn receive(api: &Api<'_>, input: &str, directory: &Path) -> Result<()> {
     let mut targets: Vec<PathBuf> = Vec::new();
     for file in &files {
         let target = directory.join(&file.name);
-        if target.symlink_metadata().is_ok() {
-            return Err("A file with this name already exists in the output directory; nothing was overwritten".into());
+        match target.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Ok(_) => return Err("A file with this name already exists in the output directory; nothing was overwritten".into()),
+            // Such as a name too long for this disk: found before the transfer.
+            Err(_) => return Err(format!("Cannot create {:?} in the output directory", file.name)),
         }
         targets.push(target);
     }
@@ -889,11 +989,10 @@ fn receive(api: &Api<'_>, input: &str, directory: &Path) -> Result<()> {
                 }
                 current[index].url.clone()
             };
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-                .map_err(|_| "Could not create download file; refusing overwrite")?;
+            // Interrupted transfers must not leave a partial file under the
+            // real name, where it looks complete and blocks the next receive.
+            let partial = directory.join(format!(".filerelay-{}.part", random_text()?));
+            let mut output = create_new(&partial).map_err(|_| "Could not create download file")?;
             let transfer = (|| {
                 let response = api
                     .storage
@@ -922,10 +1021,11 @@ fn receive(api: &Api<'_>, input: &str, directory: &Path) -> Result<()> {
                 Ok(())
             })();
             drop(output);
-            if transfer.is_err() {
-                let _ = std::fs::remove_file(&target);
+            let placed = transfer.and_then(|()| place(&partial, &target));
+            if placed.is_err() {
+                let _ = fs::remove_file(&partial);
             }
-            transfer
+            placed
         })();
         if let Err(error) = result {
             let remaining = files[index..]

@@ -15,10 +15,11 @@ use std::{
 
 type Result<T> = std::result::Result<T, String>;
 const CLIENT_ID: &str = "filerelay-cli";
+pub const USER_AGENT: &str = concat!("filerelay-cli/", env!("CARGO_PKG_VERSION"));
 // Matches CliAuthorization::CONSENT_TTL.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 const LOGIN_TIMEOUT_ERROR: &str = "Login timed out. Run filerelay login again.";
-const HELP: &str = "FileRelay CLI\n\nUsage: filerelay [--server ORIGIN] login [--no-browser]\n       filerelay [--server ORIGIN] whoami\n       filerelay [--server ORIGIN] logout\n\nServer defaults to https://www.filerelay.ai; FILERELAY_SERVER also sets it.\nHTTPS is required except http://127.0.0.1:<port> for local tests.\nLogin opens your browser; --no-browser prints the URL and accepts an approval code.\nCompare the terminal match code with the browser before approving.\nCredentials are isolated by origin and stored in the OS credential store.\nIf unavailable, a private file under your home directory is used with a warning.\nFILERELAY_CREDENTIAL_DIR selects private file storage explicitly (also for tests).\nLogout only removes the local credential. Revoke the key in Settings to disable it.\n";
+const HELP: &str = "FileRelay CLI\n\nUsage: filerelay [--server ORIGIN] login [--no-browser]\n       filerelay [--server ORIGIN] whoami\n       filerelay [--server ORIGIN] logout\n       filerelay --version\n\nServer defaults to https://www.filerelay.ai; FILERELAY_SERVER also sets it.\nHTTPS is required except http://127.0.0.1:<port> for local tests.\nLogin opens your browser; --no-browser prints the URL and accepts an approval code.\nCompare the terminal match code with the browser before approving.\nCredentials are isolated by origin and stored in the OS credential store.\nIf unavailable, a private file under your home directory is used with a warning.\nFILERELAY_CREDENTIAL_DIR selects private file storage explicitly (also for tests).\nLogout only removes the local credential. Revoke the key in Settings to disable it.\n";
 
 fn main() {
     if let Err(error) = run() {
@@ -42,6 +43,10 @@ fn run() -> Result<()> {
                 print!("{HELP}{}", commands::HELP);
                 return Ok(());
             }
+            "--version" | "-V" if action.is_none() => {
+                println!("filerelay {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             _ if action.is_none() && !arg.starts_with('-') => action = Some(arg),
             _ if action.is_some() => command_args.push(arg),
             _ => return Err("Invalid arguments. Use --help.".into()),
@@ -58,6 +63,7 @@ fn run() -> Result<()> {
     let store = credentials::Store::new(&origin)?;
     // Never follow a redirect carrying a bearer or an authorization code.
     let client = Client::builder()
+        .user_agent(USER_AGENT)
         .redirect(Policy::none())
         .timeout(Duration::from_secs(60))
         .build()

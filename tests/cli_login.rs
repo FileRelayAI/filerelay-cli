@@ -959,7 +959,9 @@ fn rest_retry_reuses_exact_mutation_and_eof_stops_without_replacement() {
                 mutations[0].headers["idempotency-key"],
                 mutations[1].headers["idempotency-key"]
             );
-            assert!(stdout.contains("/u/private-upload-token"));
+            let created: Value = serde_json::from_str(&stdout).unwrap();
+            let url = created["url"].as_str().unwrap();
+            assert!(url.ends_with("/u/private-upload-token"));
         } else {
             assert!(stdout.is_empty());
             assert!(stderr.contains("The change may already have been made."));
@@ -2378,4 +2380,264 @@ $credential.SetAccessControl($acl)
     assert!(!credential.exists());
     assert!(secret_file.exists());
     assert_eq!(server.requests.lock().unwrap().len(), 3);
+}
+
+/// App whose API answers with each status in turn, then keeps the last one.
+fn status_app(statuses: &'static [u16]) -> Server {
+    let mut call = 0;
+    Server::fixture(move |request, origin| {
+        let status = statuses[call.min(statuses.len() - 1)];
+        call += 1;
+        let body = json!({"id":1,"url":format!("{origin}/u/x"),"packages":[]});
+        assert!(request.headers["user-agent"].starts_with("filerelay-cli/"));
+        (status, body.to_string().into_bytes())
+    })
+}
+
+fn run_with_input(mut command: Command, input: &str, success: bool) -> String {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The CLI may exit before it reads its input.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    output(child.wait_with_output().unwrap(), success)
+}
+
+#[test]
+fn version_prints_the_package_version() {
+    let sandbox = Sandbox::new();
+    let text = output(sandbox.run("https://unused.invalid", "--version"), true);
+    assert_eq!(
+        text.trim(),
+        concat!("filerelay ", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn unsettled_mutation_retries_and_reads_never_claim_a_change() {
+    for (statuses, args, input, success, expected) in [
+        (
+            &[503, 429, 409, 201][..],
+            ["request", "create"],
+            "retry\nretry\nretry\n",
+            true,
+            "/u/x",
+        ),
+        (
+            &[503, 403],
+            ["request", "create"],
+            "retry\n",
+            false,
+            "HTTP 403) after an unknown outcome",
+        ),
+        // Refused outright: nothing happened, so there is nothing to retry.
+        (
+            &[409],
+            ["request", "create"],
+            "retry\n",
+            false,
+            "rejected (HTTP 409).",
+        ),
+        (&[503], ["package", "list"], "", false, "Error: Stopped.\n"),
+    ] {
+        let sandbox = Sandbox::new();
+        let server = status_app(statuses);
+        fixture_login(&sandbox, &server);
+        let mut command = sandbox.command(&server.origin);
+        command.args(args);
+        let text = run_with_input(command, input, success);
+        assert!(text.contains(expected), "{text}");
+        if args[0] == "package" {
+            assert!(
+                !text.contains("outcome") && !text.contains("change"),
+                "{text}"
+            );
+        }
+        let requests = server.requests.lock().unwrap();
+        let calls: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path.starts_with("/v1/"))
+            .collect();
+        assert_eq!(calls.len(), statuses.len());
+        assert!(calls.iter().all(|call| {
+            call.headers.get("idempotency-key") == calls[0].headers.get("idempotency-key")
+        }));
+    }
+}
+
+#[test]
+fn webhook_add_releases_its_secret_file_only_when_registration_was_refused() {
+    for (statuses, input, kept) in [
+        (&[422][..], "", false),
+        (&[503], "", true),
+        (&[503, 403], "retry\n", true),
+    ] {
+        let sandbox = Sandbox::new();
+        let server = status_app(statuses);
+        fixture_login(&sandbox, &server);
+        let secret = sandbox.credentials().join("webhook-secret");
+        let mut command = sandbox.command(&server.origin);
+        command
+            .args(["webhook", "add", "https://hooks.example.test/x"])
+            .arg("--secret-file")
+            .arg(&secret);
+        run_with_input(command, input, false);
+        assert_eq!(secret.exists(), kept, "{statuses:?}");
+    }
+}
+
+fn download_app(storage: &str, size: usize) -> Server {
+    let url = format!("{storage}/file?signature=x");
+    Server::fixture(move |request, _| {
+        assert!(!request.headers.contains_key("authorization"));
+        let body = json!({"package":{"id":"PKG-0001"},
+            "files":[{"name":"file.bin","byte_size":size,"url":url}]});
+        (200, body.to_string().into_bytes())
+    })
+}
+
+#[test]
+fn receive_link_needs_no_login_and_an_interrupted_download_can_run_again() {
+    let sandbox = Sandbox::new();
+    let downloads = sandbox.0.join("downloads");
+    fs::create_dir(&downloads).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let app = download_app(&format!("http://{}", listener.local_addr().unwrap()), 6);
+    let receive = || {
+        let mut command = sandbox.command(&app.origin);
+        command
+            .args(["receive", &format!("{}/d/grant", app.origin), "--output"])
+            .arg(&downloads)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n";
+
+    let mut child = receive();
+    let (mut socket, _) = listener.accept().unwrap();
+    read_request(&socket);
+    socket.write_all(head).unwrap();
+    socket.write_all(b"abc").unwrap();
+    // The first progress output shows that partial bytes have arrived.
+    child
+        .stderr
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut [0; 9])
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!downloads.join("file.bin").exists());
+
+    let child = receive();
+    let (mut socket, _) = listener.accept().unwrap();
+    read_request(&socket);
+    socket.write_all(head).unwrap();
+    socket.write_all(b"abcdef").unwrap();
+    output(child.wait_with_output().unwrap(), true);
+    assert_eq!(fs::read(downloads.join("file.bin")).unwrap(), b"abcdef");
+    assert!(sandbox.files().is_empty());
+}
+
+#[test]
+fn receive_never_replaces_a_file_that_appears_during_the_download() {
+    let sandbox = Sandbox::new();
+    let downloads = sandbox.0.join("downloads");
+    fs::create_dir(&downloads).unwrap();
+    let target = downloads.join("file.bin");
+    let storage = {
+        let target = target.clone();
+        Server::fixture(move |_, _| {
+            fs::write(&target, "mine").unwrap();
+            (200, b"theirs".to_vec())
+        })
+    };
+    let app = download_app(&storage.origin, 6);
+    let text = output(
+        sandbox
+            .command(&app.origin)
+            .args(["receive", &format!("{}/d/grant", app.origin), "--output"])
+            .arg(&downloads)
+            .output()
+            .unwrap(),
+        false,
+    );
+    assert!(text.contains("nothing was overwritten"), "{text}");
+    assert_eq!(fs::read(&target).unwrap(), b"mine");
+    assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
+}
+
+#[test]
+fn send_starts_single_uploads_before_parts_and_stops_on_an_expired_link() {
+    for expired in [false, true] {
+        let sandbox = Sandbox::new();
+        let flights = Arc::new(Flights::default());
+        let storage = Server::storage(flights.clone(), |_, flights| {
+            flights.hold(|seen| seen.paths.len() >= 4);
+            200
+        });
+        let lifetime = if expired { 0 } else { 900 };
+        let parts: Vec<_> = (1..=5)
+            .map(|n| format!("{}/part-{n}?X-Amz-Expires=900", storage.origin))
+            .collect();
+        let app = package_app(json!([
+            {"id":1,"upload":{"kind":"multipart","upload_id":"u","part_size":1,"part_urls":parts}},
+            {"id":2,"upload":single(&storage.origin, &format!("small?X-Amz-Expires={lifetime}"), 5)}
+        ]));
+        fixture_login(&sandbox, &app);
+        let mut command = sandbox.command(&app.origin);
+        command.arg("send");
+        for name in ["large", "small"] {
+            fs::write(sandbox.0.join(name), "12345").unwrap();
+            command.arg(sandbox.0.join(name));
+        }
+        let text = output(command.output().unwrap(), !expired);
+        let seen = flights.seen.lock().unwrap();
+        if expired {
+            assert!(text.contains("An upload link expired"), "{text}");
+            assert!(seen.paths.is_empty());
+        } else {
+            assert!(
+                seen.paths[..4]
+                    .iter()
+                    .any(|path| path.starts_with("/small")),
+                "{:?}",
+                seen.paths
+            );
+        }
+    }
+}
+
+// Without a session bus there is no OS store, as on a headless server.
+#[cfg(target_os = "linux")]
+#[test]
+fn headless_logout_succeeds_when_the_login_was_in_the_private_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let server = Server::new(200, "normal");
+    let headless = || {
+        let mut command = sandbox.command(&server.origin);
+        command
+            .env_remove("FILERELAY_CREDENTIAL_DIR")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env("HOME", &sandbox.0);
+        command
+    };
+    let mut login = Login::start_command(headless(), &server, true);
+    login.paste();
+    login.finish(true);
+    let directory = sandbox.0.join(".filerelay/credentials");
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    let text = output(headless().arg("logout").output().unwrap(), true);
+    assert!(text.contains("Removed the local credential file"), "{text}");
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+
+    // With no credential file, its directory's mode is not the problem.
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    let text = output(headless().arg("logout").output().unwrap(), false);
+    assert!(text.contains("could not confirm logout"), "{text}");
 }

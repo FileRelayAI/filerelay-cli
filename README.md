@@ -2,6 +2,16 @@
 
 Send and receive files from the terminal with [FileRelay](https://www.filerelay.ai). Create upload requests, share expiring download links, review audit history and manage webhooks.
 
+## Install
+
+On macOS or Linux, including WSL:
+
+```sh
+curl -fsSL https://www.filerelay.ai/cli/install.sh | sh
+```
+
+This installs to `~/.local/bin`. Set `FILERELAY_INSTALL_DIR` or `FILERELAY_VERSION` on `sh` to change the directory or pin a release. For Windows, download the zip from [GitHub Releases](https://github.com/FileRelayAI/filerelay-cli/releases). The Windows build has not been tested on Windows, and the macOS binaries are not notarized.
+
 ## Build
 
 Install [rustup](https://rustup.rs/). This checkout pins Rust 1.99.0 in [rust-toolchain.toml](rust-toolchain.toml). Build from the repository root.
@@ -30,7 +40,7 @@ The key belongs to the workspace you approve. Switching workspaces in the browse
 filerelay logout
 ```
 
-Logout removes the local credential. It does not revoke the server key, so revoke the named key in FileRelay Settings when you want to disable it.
+Logout removes the local credential. If the credential was in the private file and the operating system store is unavailable, logout removes the file and says the store was not checked. Logout does not revoke the server key, so revoke the named key in FileRelay Settings when you want to disable it.
 
 ## Choose a server
 
@@ -70,15 +80,19 @@ filerelay webhook list
 filerelay webhook remove 123
 ```
 
-The output directory for `receive` must already exist. Downloads do not overwrite existing files. Unsafe names, reserved names, and case-insensitive duplicate names are refused.
+`request create` prints JSON; the upload link is its `url` field. Receiving a download link needs no login, while receiving by package ID does.
+
+The output directory for `receive` must already exist. Downloads do not overwrite existing files. Each file gets its real name only once it is complete. An interrupted download can leave a hidden `.filerelay-*.part` file, which is safe to delete. Unsafe names, reserved names, and case-insensitive duplicate names are refused.
 
 `package grant` creates a bearer link that anyone holding it can use. The default and maximum lifetime is one hour. Package retention can shorten the effective expiry.
 
-Webhook registration requires a new secret-file path inside an existing private directory. The CLI protects the file before registering, saves the one-time signing secret there, and never prints the secret. On Windows, give the directory access only to your account instead of using `chmod`.
+Webhook registration requires a new secret-file path inside an existing private directory. The CLI protects the file before registering, saves the one-time signing secret there, and never prints the secret. If FileRelay rejects the registration, the CLI removes the empty file. On Windows, give the directory access only to your account instead of using `chmod`.
 
 File bytes stream directly between the CLI and storage. Progress and the pending package ID go to standard error. Successful package data goes to standard output. Keep printed upload-request and download-link URLs private because anyone holding one may use it.
 
 Every source file for `send` must be readable and nonempty before a package is created. Duplicate basenames are rejected before upload. The CLI asks FileRelay to finalize the package once all uploads have succeeded.
+
+Files of up to 100 MiB must start uploading within 15 minutes of the start of `send`, because their upload links cannot be renewed. They are sent before larger files. On a slow connection, split a large batch of such files into several sends.
 
 Package list and audit return one bounded page. There is no automatic pagination.
 
@@ -115,7 +129,7 @@ cat "$out/BUILD-INFO"
 
 Check the version and clean commit in `BUILD-INFO` before distributing the archives. Each archive includes runtime and dependency notices. The script does not publish a release.
 
-[install.sh](install.sh) downloads a published macOS or Linux archive from [GitHub Releases](https://github.com/FileRelayAI/filerelay-cli/releases) and verifies it against `SHA256SUMS`. Until a release is available, build from source. The checksums detect damaged downloads. A trusted release source is still required.
+[install.sh](install.sh) downloads a published macOS or Linux archive from [GitHub Releases](https://github.com/FileRelayAI/filerelay-cli/releases) and verifies it against `SHA256SUMS`. The checksums detect damaged downloads. A trusted release source is still required.
 
 For service and API documentation, visit [FileRelay Developers](https://www.filerelay.ai/developers).
 

@@ -136,34 +136,44 @@ impl Store {
         })
     }
 
-    fn remove_file(&self) -> Result<()> {
+    /// Whether there was a credential file to remove.
+    fn remove_file(&self) -> Result<bool> {
         let Ok(directory) = self.directory() else {
-            return Ok(());
+            return Ok(false);
         };
-        if fs::symlink_metadata(&directory).is_ok() {
-            private_directory(&directory)?;
+        let path = self.path(&directory);
+        // Without a credential file, the state of its directory does not matter.
+        if fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(false);
         }
-        match fs::remove_file(self.path(&directory)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err("Could not remove local credential file".into()),
-        }
+        private_directory(&directory)?;
+        fs::remove_file(path).map_err(|_| "Could not remove local credential file")?;
+        Ok(true)
     }
 
     pub fn delete(&self) -> Result<()> {
-        self.remove_file()?;
-        if !self.file_only {
-            let entry = self.entry().map_err(|_| "OS credential store unavailable; could not confirm logout. Revoke the key in Settings.")?;
-            match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => (),
-                Err(_) => {
-                    return Err(
-                        "Could not remove OS credential. Revoke the key in Settings.".into(),
-                    );
-                }
-            }
+        let removed = self.remove_file()?;
+        if self.file_only {
+            return Ok(());
         }
-        Ok(())
+        let failure = match self.entry().map(|entry| entry.delete_credential()) {
+            Ok(Ok(()) | Err(keyring::Error::NoEntry)) => return Ok(()),
+            Ok(Err(_)) => "Could not remove OS credential. Revoke the key in Settings.",
+            Err(_) => {
+                "OS credential store unavailable; could not confirm logout. Revoke the key in Settings."
+            }
+        };
+        // Login writes the file only when the OS store is unavailable, so the
+        // file held the current login.
+        if removed {
+            eprintln!(
+                "Removed the local credential file. The OS credential store is unavailable, so an older login saved there was not checked."
+            );
+            return Ok(());
+        }
+        Err(failure.into())
     }
 }
 
